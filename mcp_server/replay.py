@@ -49,7 +49,7 @@ def isolated_snapshot(products):
             server.catalog_override.reset(token)
 
 
-def replay(case, proposal=None):
+def replay(case, proposal=None, explain=False):
     require_fields(case, {
         "schema", "budget_inr", "allowed", "catalog", "items", "expected", "total_paise"
     }, "fixture")
@@ -100,8 +100,13 @@ def replay(case, proposal=None):
             verdict = server.tool_propose_purchase(mid, items)
             actual = verdict.get("rule_id") or verdict["decision"]
             audited = store.verify_audit()["ok"] and not store.orders()
-            return {"decision": actual, "total_paise": total, "audit_ok": audited, "same_items": same_items,
-                    "matched": audited and same_items and actual == case["expected"] and total == case["total_paise"]}
+            checks = {"same_items": same_items, "decision": actual == case["expected"],
+                      "total_paise": total == case["total_paise"], "audit_ok": audited}
+            result = {"decision": actual, "total_paise": total, "audit_ok": audited, "same_items": same_items,
+                      "matched": all(checks.values())}
+            if explain:
+                result["mismatches"] = [name for name, ok in checks.items() if not ok]
+            return result
 
 
 class InputError(ValueError):
@@ -124,10 +129,10 @@ def read_json(path):
         raise InputError(f"invalid JSON in {path.name!r}") from exc
 
 
-def run_case(path, proposal=None):
+def run_case(path, proposal=None, explain=False):
     case = read_json(path)
     try:
-        return replay(case, proposal)
+        return replay(case, proposal, explain)
     except InputError:
         raise
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError) as exc:
@@ -136,7 +141,7 @@ def run_case(path, proposal=None):
         raise InputError("cannot access temporary replay storage") from exc
 
 
-def run_folder(folder):
+def run_folder(folder, explain=False):
     try:
         cases = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".json" and p.is_file())
     except OSError as exc:
@@ -146,7 +151,7 @@ def run_folder(folder):
     matched = 0
     for path in cases:
         try:
-            result = run_case(path)
+            result = run_case(path, explain=explain)
         except InputError as exc:
             result = {"matched": False, "error": str(exc)}
         matched += int(result["matched"])
@@ -160,6 +165,8 @@ def main():
     parser = argparse.ArgumentParser(prog="sellable-replay", description=__doc__)
     parser.add_argument("fixture", type=Path, help="A cart-v1 file or directory of .json fixtures")
     parser.add_argument("--proposal", type=Path, help="Compare an agent's SKU/quantity array with this baseline")
+    parser.add_argument("--explain", action="store_true",
+                        help="add 'mismatches', the names of the comparisons that failed")
     parser.add_argument("--version", action="version", help="print the installed version and exit",
                         version=f"%(prog)s {server.SERVER_INFO['version']}")
     args = parser.parse_args()
@@ -167,11 +174,11 @@ def main():
         if args.fixture.is_dir():
             if args.proposal:
                 parser.error("--proposal requires a single fixture file")
-            return run_folder(args.fixture)
+            return run_folder(args.fixture, args.explain)
         proposal = read_json(args.proposal) if args.proposal else None
         if args.proposal and not isinstance(proposal, list):
             parser.error("invalid proposal: expected a JSON array of SKU and quantity objects")
-        result = run_case(args.fixture, proposal)
+        result = run_case(args.fixture, proposal, args.explain)
     except InputError as exc:
         parser.error(str(exc))
     except OSError as exc:

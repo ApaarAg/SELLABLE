@@ -84,6 +84,17 @@ def test_empty_directory_and_ambiguous_proposal(tmp_path, monkeypatch, capsys):
     assert status == 2 and not rows and "single fixture" in err
 
 
+def test_folder_explains_each_case(tmp_path, monkeypatch, capsys):
+    cart = json.loads(SAMPLE.read_text(encoding="utf-8"))
+    (tmp_path / "a.json").write_text(json.dumps(cart), encoding="utf-8")
+    (tmp_path / "b.json").write_text(json.dumps({**cart, "expected": "PENDING"}), encoding="utf-8")
+    (tmp_path / "c.json").write_text("{", encoding="utf-8")
+    status, rows, err = invoke(monkeypatch, capsys, tmp_path, "--explain")
+    assert status == 1 and not err
+    assert [r.get("mismatches") for r in rows] == [[], ["decision"], None, None]
+    assert rows[2]["error"] and rows[3] == {"summary": {"matched": 1, "failed": 2}}
+
+
 def test_folder_runs_mixed_case_json_extensions(tmp_path, monkeypatch, capsys):
     cart = json.loads(SAMPLE.read_text(encoding="utf-8"))
     (tmp_path / "good.json").write_text(json.dumps(cart), encoding="utf-8")
