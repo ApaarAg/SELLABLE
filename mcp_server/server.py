@@ -19,6 +19,7 @@ Payments are executed by a simulated provider and recorded locally; nothing is c
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -29,6 +30,7 @@ import time
 import traceback
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,7 +72,7 @@ def _package_version() -> str:
         return json.loads((root / "server.json").read_text(encoding="utf-8"))["version"]
 
 
-SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "sellable", "version": _package_version()}
 APPROVAL_TTL_S = 600
 MAX_WAITING = 32  # requests held while a person is being asked
@@ -81,7 +83,8 @@ INSTRUCTIONS = (
     "first, search the catalog, then propose_purchase. If the gateway approves, call "
     "place_order with the approval_id. You cannot set prices, payees or budgets: amounts come "
     "from the server-side catalog and limits from the user's signed mission. If a proposal is "
-    "rejected, read the rule_id and hint and adjust the basket; don't try to work around it."
+    "rejected, read the rule_id and hint and adjust the basket; don't try to work around it. "
+    "If you lose an approval_id, call list_approvals instead of proposing the basket again."
 )
 
 SHOP_PROMPT: dict[str, Any] = {
@@ -137,6 +140,14 @@ TOOLS: list[dict[str, Any]] = [
          "mission_id": {"type": "string"}, "items": _ITEMS_SCHEMA,
          "justification": {"type": "string", "maxLength": 500}},
          "required": ["mission_id", "items"]}},
+    {"name": "list_approvals",
+     "title": "List open approvals",
+     "description": "Approvals for one mission that are not used or expired, with their basket, amount "
+                    "and time left. Call it when the reply to propose_purchase was lost, before "
+                    "proposing the same basket again.",
+     "annotations": {"readOnlyHint": True},
+     "inputSchema": {"type": "object", "properties": {"mission_id": {"type": "string"}},
+                     "required": ["mission_id"]}},
     {"name": "place_order",
      "title": "Place an approved order",
      "description": "Execute a basket the gateway approved. Takes only the approval_id; the "
@@ -238,12 +249,17 @@ def _find_sku(sku: str) -> str | None:
     return s if s in _catalog() else None
 
 
+def _open_approvals(mission_id: str, now: int) -> dict[str, dict[str, Any]]:
+    """Approvals that were minted but are not used, expired or denied yet."""
+    # A human-denied approval (merchant review) can never be placed, so it is not open.
+    return {aid: a for aid, a in store.approvals().items()
+            if a["mission_id"] == mission_id and not a["used"] and now < a["expires_at"]
+            and a.get("review") != "DENIED"}
+
+
 def _pending_paise(mission_id: str, now: int) -> int:
-    """Budget held by approvals that were minted but are not used, expired or denied yet."""
-    # A human-denied approval (merchant review) can never be placed, so it holds nothing.
-    return sum(a["amount_paise"] for a in store.approvals().values()
-               if a["mission_id"] == mission_id and not a["used"] and now < a["expires_at"]
-               and a.get("review") != "DENIED")
+    """Budget held by open approvals."""
+    return sum(a["amount_paise"] for a in _open_approvals(mission_id, now).values())
 
 
 def _mission_status(rec: dict[str, Any], remaining_paise: int, now: int) -> str:
@@ -494,6 +510,8 @@ def tool_propose_purchase(mission_id: str, items: list[dict[str, Any]],
     if not isinstance(mission_id, str):
         return _reject_basket(mission_id, "mission_id must be text.")
     mission_id = mission_id.strip()
+    if not mission_id:
+        return _reject_basket(mission_id, "mission_id must not be blank.")
     if not isinstance(justification, str) or len(justification) > 500:
         return _reject_basket(
             mission_id, "justification must be text of at most 500 characters."
@@ -556,7 +574,8 @@ def tool_propose_purchase(mission_id: str, items: list[dict[str, Any]],
                               f"by unused approvals; this basket would take the mission "
                               f"to {_inr(committed + total, ccy)} of {_inr(rec['budget_paise'], ccy)}",
                        hint=f"remaining budget is {_inr(rec['budget_paise'] - committed, ccy)}; "
-                            f"place or let expire the approvals you already hold")
+                            f"place or let expire the approvals you already hold "
+                            f"(list_approvals shows them)")
         elif short:
             details = ", ".join(f"{s} (asked {q}, {left} left)" for s, q, left in short)
             hint = "choose another product" if any(left == 0 for _, _, left in short) else "try a smaller quantity"
@@ -589,6 +608,30 @@ def tool_propose_purchase(mission_id: str, items: list[dict[str, Any]],
                         "proposal_hash": v.proposal_hash,
                         "justification": (justification or "")[:500]})
     return out
+
+
+def tool_list_approvals(mission_id: str) -> dict[str, Any]:
+    mission_id = mission_id.strip()
+    if not mission_id:
+        return {"error": "mission_id must not be blank."}
+    rec = store.missions().get(mission_id)
+    if rec is None:
+        return {"error": f"unknown mission {mission_id}"}
+    now = int(time.time())
+    if rec.get("revoked") or now >= rec["expires_at"]:
+        return {"approvals": []}  # place_order refuses every approval of an inactive mission
+    ccy = rec.get("currency")
+    reviewed = store.database.get() is not None  # merchant mode: a person decides first
+    # Fields are picked one by one, so nothing added to the stored record can leak from here.
+    return {"approvals": [
+        {"approval_id": aid,
+         "decision": "PENDING" if reviewed and a.get("review") != "APPROVED" else "APPROVE",
+         "items": [{"sku": s, "qty": q} for s, q in a["items"]],
+         "amount_paise": a["amount_paise"], "amount": _inr(a["amount_paise"], ccy),
+         **({} if ccy is None else {"currency": ccy}),
+         "expires_in_seconds": a["expires_at"] - now}
+        for aid, a in sorted(_open_approvals(mission_id, now).items(),
+                             key=lambda entry: entry[1]["expires_at"])]}
 
 
 @dataclass
@@ -700,12 +743,23 @@ def tool_place_order(approval_id: str) -> dict[str, Any]:
 
 
 def tool_get_order(order_id: str) -> dict[str, Any]:
-    if isinstance(order_id, str):
-        order_id = order_id.strip()
+    if not isinstance(order_id, str):
+        return {"error": "order_id must be text."}
+    order_id = order_id.strip()
+    if not order_id:
+        return {"error": "order_id must not be blank."}
     return store.orders().get(order_id) or {"error": f"unknown order {order_id}"}
 
 
 def tool_list_orders(mission_id: str | None = None) -> dict[str, Any]:
+    if mission_id is not None:
+        if not isinstance(mission_id, str):
+            return {"error": "mission_id must be text."}
+        mission_id = mission_id.strip()
+        if not mission_id:
+            return {"error": "mission_id must not be blank."}
+        if mission_id not in store.missions():
+            return {"error": f"unknown mission {mission_id}"}
     os_ = [o for o in store.orders().values() if not mission_id or o["mission_id"] == mission_id]
     return {"orders": sorted(os_, key=lambda o: o["created_at"])}
 
@@ -713,12 +767,45 @@ def tool_list_orders(mission_id: str | None = None) -> dict[str, Any]:
 TOOL_FUNCS: dict[str, Callable[..., Any]] = {
     "search_catalog": tool_search_catalog, "get_product": tool_get_product,
     "list_categories": tool_list_categories, "list_missions": tool_list_missions,
-    "propose_purchase": tool_propose_purchase, "place_order": tool_place_order,
+    "propose_purchase": tool_propose_purchase, "list_approvals": tool_list_approvals,
+    "place_order": tool_place_order,
     "get_order": tool_get_order, "list_orders": tool_list_orders,
     "get_policy": lambda: POLICY, "verify_audit_log": store.verify_audit,
 }
 
 _TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
+
+# ---- resources ----------------------------------------------------------------------------------
+
+# Read-only context a client can show the person without a model turn. Each one returns what the
+# matching tool returns, so nothing is visible here that a tool does not already show.
+POLICY_URI = "sellable://policy"
+AUDIT_URI = "sellable://audit/summary"
+MISSION_URI = "sellable://missions/"
+
+
+def _list_resources() -> list[dict[str, Any]]:
+    fixed = [
+        {"uri": POLICY_URI, "name": "policy", "title": "Purchase rules",
+         "description": "The deterministic rules that gate every purchase."},
+        {"uri": AUDIT_URI, "name": "audit-summary", "title": "Audit log summary",
+         "description": "Whether the hash chain verifies, and how many entries it has."},
+    ]
+    missions = [{"uri": MISSION_URI + mission_id, "name": mission_id, "title": f"Mission {mission_id}",
+                 "description": rec["intent"]} for mission_id, rec in store.missions().items()]
+    return [{**resource, "mimeType": "application/json"} for resource in fixed + missions]
+
+
+def _read_resource(uri: str) -> dict[str, Any] | None:
+    """The data behind a resource, or None if there is no such resource."""
+    if uri == POLICY_URI:
+        return TOOL_FUNCS["get_policy"]()
+    if uri == AUDIT_URI:
+        return TOOL_FUNCS["verify_audit_log"]()
+    if uri.startswith(MISSION_URI):
+        rec = store.missions().get(uri.removeprefix(MISSION_URI))
+        return None if rec is None else _mission_view(rec)
+    return None
 
 
 # ---- JSON-RPC over stdio --------------------------------------------------------------------------
@@ -776,6 +863,12 @@ def _validate_args(schema: dict[str, Any], arguments: dict[str, Any]) -> tuple[d
                 return {}, f"{key} must be integer"
         else:
             cleaned[key] = val
+        if expected in ("integer", "number"):
+            field = props[key]
+            if "minimum" in field and val < field["minimum"]:
+                return {}, f"{key} must be at least {field['minimum']}"
+            if "maximum" in field and val > field["maximum"]:
+                return {}, f"{key} must be at most {field['maximum']}"
     return cleaned, None
 
 
@@ -791,6 +884,27 @@ def _listed_tools(version: str | None) -> list[dict[str, Any]]:
     if version is None or version < "2025-06-18":
         return TOOLS
     return [{**tool, "outputSchema": OUTPUT_SCHEMAS[tool["name"]]} for tool in TOOLS]
+
+
+def _handle_resources(req_id: Any, method: str, params: dict[str, Any]) -> str:
+    """Answer resources/list or resources/read. Neither one changes the store."""
+    uri = params.get("uri")
+    if method == "resources/read" and not isinstance(uri, str):
+        return _error(req_id, -32602, "invalid params: uri must be a string")
+    try:
+        with store.locked():
+            if method == "resources/list":
+                return _result(req_id, {"resources": _list_resources()})
+            data = _read_resource(str(uri))
+    except store.StoreError as exc:
+        return _error(req_id, -32603, f"resource error: {exc}")
+    except Exception:  # same rule as tools/call: details go to stderr, not to the client
+        traceback.print_exc(file=sys.stderr)
+        return _error(req_id, -32603, "internal error")
+    if data is None:
+        return _error(req_id, -32002, "resource not found")
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    return _result(req_id, {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]})
 
 
 def handle_message(msg: dict[str, Any],
@@ -810,7 +924,7 @@ def handle_message(msg: dict[str, Any],
         return _error(req_id, -32602, "invalid params: expected an object")
     if method == "initialize":
         return _result(req_id, {"protocolVersion": negotiated_version(params),
-                                "capabilities": {"tools": {}, "prompts": {}},
+                                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
                                 "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS})
     if method == "ping":
         return _result(req_id, {})
@@ -834,6 +948,8 @@ def handle_message(msg: dict[str, Any],
         return _result(req_id, {"messages": [
             {"role": "user", "content": {"type": "text", "text": text}}
         ]})
+    if method in ("resources/list", "resources/read"):
+        return _handle_resources(req_id, method, params or {})
     if method == "tools/list":
         return _result(req_id, {"tools": _listed_tools(version)})
     if method == "tools/call":
@@ -1006,6 +1122,45 @@ class _StdioSession:
         return "cancel"  # the client went away
 
 
+_catalog_home = ExitStack()  # keeps the snapshot home active for this command
+
+
+def read_catalog(path: Path, data: bytes | None = None) -> dict[str, dict[str, Any]]:
+    """Read a custom catalog through the shared local CSV reader."""
+    from mcp_server import sources
+
+    products = sources.local(path, data=data)
+    if not products:
+        raise ValueError("catalog is empty")
+    return products
+
+
+def _apply_catalog(path_text: str) -> None:
+    path = Path(path_text).expanduser().resolve()
+    try:
+        data = path.read_bytes()
+        products = read_catalog(path, data)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise SystemExit(f'--catalog: {exc}') from None
+    digest = hashlib.sha256(os.fsencode(path) + b'\0' + data).hexdigest()
+    base = Path(os.environ.get('SELLABLE_HOME') or Path.home() / '.sellable')
+    _catalog_home.enter_context(store.use_home(base / "snapshots" / digest))
+    CATALOG.clear()
+    CATALOG.update(products)
+
+
+def _extract_catalog(argv: list[str]) -> list[str]:
+    argv = list(argv)
+    start = 2 if argv[:2] == ['mission', 'new'] else 1 if argv[:1] == ['serve'] else 0
+    if (start or argv[:1] == ['--catalog']) and '--catalog' in argv[start:]:
+        index = argv.index('--catalog', start)
+        if len(argv) <= index + 1:
+            raise SystemExit('--catalog requires a CSV path')
+        _apply_catalog(argv[index + 1])
+        del argv[index:index + 2]
+    return argv
+
+
 def serve() -> None:
     _StdioSession().run()
 
@@ -1015,7 +1170,7 @@ def main() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    argv = sys.argv[1:]
+    argv = _extract_catalog(sys.argv[1:])
     if len(argv) > 1 and argv[0] == "serve":
         import argparse
         ap = argparse.ArgumentParser(prog="sellable-mcp serve")

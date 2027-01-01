@@ -401,6 +401,21 @@ def test_store_that_cannot_be_judged_is_not_reported_as_broken(shop, monkeypatch
         assert cli.main(["check", bad]) == 2
 
 
+@pytest.mark.parametrize("address", [
+    "shop.example.", " SHOP.example. ", "https://shop.example./collections/all", "shop.example.:443"])
+def test_address_may_end_in_one_dot(shop, address):
+    shop([[_variant("a")]], {"a": (2000, "USD")})
+    assert sc.check(address)["store"] == "shop.example"
+
+
+@pytest.mark.parametrize("address", [
+    "shop.example..", ".", " ", "localhost.", "127.0.0.1.", "shop.example.:8080", "user@shop.example."])
+def test_other_addresses_with_a_dot_are_still_refused(monkeypatch, address):
+    monkeypatch.setattr(sc, "_fetch", lambda *a: pytest.fail("contacted a refused address"))
+    with pytest.raises(sc.CannotCheck):
+        sc.check(address)
+
+
 @pytest.mark.parametrize("line", [
     {"item": {"id": "a"}, "totals": []},
     {"item": {"id": "a"}, "totals": [{"type": "subtotal", "amount": 10 ** 400}]},
@@ -592,6 +607,30 @@ def test_store_address_rejects_credentials_without_echoing_them(store, monkeypat
     assert "user name or password" in err
     assert "alice" not in err
     assert "hunter2" not in err
+
+
+@pytest.mark.parametrize("store,host", [
+    ("www.müller.de", "www.xn--mller-kva.de"),
+    ("www.xn--mller-kva.de", "www.xn--mller-kva.de"),
+    ("www.müller.de.", "www.xn--mller-kva.de"),
+    ("https://shop.भारत.:443/products", "shop.xn--h2brj9c"),
+    ("https://www.MÜLLER.de:443/products", "www.xn--mller-kva.de"),
+    ("shop.xn--h2brj9c", "shop.xn--h2brj9c"),
+    ("shop.भारत", "shop.xn--h2brj9c"),
+    ("shop.example", "shop.example"),
+])
+def test_store_address_accepts_non_english_names(store, host):
+    assert sc._host(store) == host
+
+
+@pytest.mark.parametrize("store", [
+    "127.0.0.1", "10.0.0.5", "[::1]", "localhost", "shop.example:8443", "www.müller.de:8443", "shop.xn--h2brj9c:8443",
+    "１２７.０.０.１",  # full-width digits, which idna turns into 127.0.0.1
+    "müller..de", "www.müller.de..", "xn--h2brj9c", "shop.xn--",
+])
+def test_store_address_still_refuses_addresses_that_are_not_store_names(store):
+    with pytest.raises(sc.CannotCheck, match="is not a store address"):
+        sc._host(store)
 
 
 def _resolves_to(monkeypatch, **hosts):

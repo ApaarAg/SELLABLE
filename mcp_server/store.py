@@ -24,6 +24,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -249,17 +250,31 @@ class AuditError(ValueError):
     """A damaged audit log cannot accept new events."""
 
 
-def inspect_audit() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+@dataclass(frozen=True)
+class _AuditHead:
+    identity: tuple[int, int, int, int, int]
+    count: int
+    head: str
+    open_line: bool
+    digest: bytes
+
+
+# Process-local, bounded cache. Explicit verification never uses it.
+_verified: dict[Path, _AuditHead] = {}
+
+
+def _identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _remember(path: Path, head: _AuditHead) -> None:
+    if len(_verified) >= 128:
+        _verified.clear()
+    _verified[path] = head
+
+
+def _verify_lines(lines: list[bytes]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Return the verified prefix and the first failure, without skipping damage."""
-    db = database.get()
-    if db is not None:
-        lines = [row[0].encode() for row in db.execute("SELECT body FROM audit ORDER BY seq")]
-    else:
-        path = home() / "audit.jsonl"
-        try:
-            lines = path.read_bytes().splitlines() if path.exists() else []
-        except OSError as exc:
-            raise StoreError(f"{path}: {exc}") from exc
     entries: list[dict[str, Any]] = []
     prev = GENESIS
     count = sum(bool(line.strip()) for line in lines)
@@ -280,26 +295,98 @@ def inspect_audit() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return entries, {"ok": True, "entries": count, "head": prev}
 
 
+def inspect_audit() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Always verify the whole chain; a successful file scan can warm append's cache."""
+    db = database.get()
+    if db is not None:
+        return _verify_lines([row[0].encode() for row in db.execute("SELECT body FROM audit ORDER BY seq")])
+    path = (home() / "audit.jsonl").absolute()
+    _verified.pop(path, None)
+    try:
+        with path.open("rb") as f:
+            before = _identity(os.fstat(f.fileno()))
+            data = f.read()
+            after = _identity(os.fstat(f.fileno()))
+    except FileNotFoundError:
+        return _verify_lines([])
+    except OSError as exc:
+        raise StoreError(f"{path}: {exc}") from exc
+    entries, report = _verify_lines(data.splitlines())
+    if report["ok"] and before == after and len(data) == after[2]:
+        _remember(path, _AuditHead(after, len(entries), report["head"],
+                                  bool(data) and not data.endswith(b"\n"),
+                                  hashlib.sha256(data).digest()))
+    return entries, report
+
+
+def _audit_error(report: dict[str, Any]) -> AuditError:
+    detail = report.get("error", f"broken chain at sequence {report['first_bad_seq']}")
+    return AuditError(f"audit.jsonl: {detail}. Run sellable-mcp audit verify")
+
+
 def audit_entries() -> list[dict[str, Any]]:
     entries, report = inspect_audit()
     if not report["ok"]:
-        detail = report.get("error", f"broken chain at sequence {report['first_bad_seq']}")
-        raise AuditError(f"audit.jsonl: {detail}. Run sellable-mcp audit verify")
+        raise _audit_error(report)
     return entries
 
 
+def _new_entry(body: dict[str, Any], count: int, prev: str) -> dict[str, Any]:
+    body = {**body, "ts": int(time.time()), "seq": count}
+    return {"body": body, "prev": prev, "hash": _entry_hash(prev, body)}
+
+
 def append_audit(body: dict[str, Any]) -> dict[str, Any]:
-    entries = audit_entries()
-    prev = entries[-1]["hash"] if entries else GENESIS
-    body = {**body, "ts": int(time.time()), "seq": len(entries)}
-    entry = {"body": body, "prev": prev, "hash": _entry_hash(prev, body)}
     db = database.get()
     if db is not None:
+        entries = audit_entries()
+        entry = _new_entry(body, len(entries), entries[-1]["hash"] if entries else GENESIS)
         db.execute("INSERT INTO audit(body) VALUES(?)", (json.dumps(entry),))
         return entry
-    with (home() / "audit.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    return entry
+
+    path = (home() / "audit.jsonl").absolute()
+    cached = _verified.pop(path, None)
+    try:
+        # The caller's store.locked() serialises cooperating writers. Inspect and
+        # append through the same descriptor, not two separate path opens.
+        with path.open("a+b") as f:
+            before = _identity(os.fstat(f.fileno()))
+            # Metadata alone cannot establish that the historical bytes are
+            # unchanged (coarse POSIX timestamps, restored mtime, Windows ctime).
+            # Check the digest on every platform. A matching digest avoids
+            # parsing and hashing every individual entry again.
+            f.seek(0)
+            data = f.read()
+            if _identity(os.fstat(f.fileno())) != before or len(data) != before[2]:
+                raise AuditError("audit.jsonl: changed during verification. Run sellable-mcp audit verify")
+            fingerprint = hashlib.sha256(data)
+            if (cached is None or cached.identity[:3] != before[:3]
+                    or cached.digest != fingerprint.digest()):
+                entries, report = _verify_lines(data.splitlines())
+                if not report["ok"]:
+                    raise _audit_error(report)
+                cached = _AuditHead(before, len(entries), report["head"],
+                                    bool(data) and not data.endswith(b"\n"), fingerprint.digest())
+
+            entry = _new_entry(body, cached.count, cached.head)
+            payload = (("\n" if cached.open_line else "")
+                       + json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+            # Compare timestamps only between stats of the same descriptor.
+            # Windows path.stat() may report a different ctime; the path check
+            # only detects replacement or a size change, not timestamp drift.
+            if (_identity(os.fstat(f.fileno())) != before
+                    or _identity(path.stat())[:3] != before[:3]):
+                raise AuditError("audit.jsonl: changed before append. Run sellable-mcp audit verify")
+            f.write(payload)
+            f.flush()
+            after = _identity(os.fstat(f.fileno()))
+            if after[:2] == before[:2] and after[2] == before[2] + len(payload):
+                fingerprint.update(payload)
+                _remember(path, _AuditHead(after, cached.count + 1, entry["hash"], False,
+                                          fingerprint.digest()))
+            return entry
+    except OSError as exc:
+        raise StoreError(f"{path}: {exc}") from exc
 
 
 def verify_audit() -> dict[str, Any]:

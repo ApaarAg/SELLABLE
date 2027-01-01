@@ -17,11 +17,15 @@ def clamp_offer(raw_price_paise: int, bounds: NegotiationBounds,
                 actor, qty: int, rationale: str, turn: int) -> Offer:
     """Clamp a raw LLM-proposed price into [floor, ceiling].
 
+    floor_paise and ceiling_paise are per-unit prices, and so is the price
+    strategies.py proposes, so the clamp is per-unit too: qty is carried on
+    the Offer but never scales the bounds.
+
     The clamped price becomes the authoritative price_paise. The raw price is
     preserved on the Offer for audit (reviewers can see the LLM misbehaved).
     """
-    floor = bounds.floor_paise * qty
-    ceiling = bounds.ceiling_paise * qty
+    floor = bounds.floor_paise
+    ceiling = bounds.ceiling_paise
     clamped = max(floor, min(ceiling, raw_price_paise))
     return Offer(
         actor=actor,

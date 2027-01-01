@@ -188,6 +188,21 @@ def test_search_pages_cover_catalog_once(setup):
     assert sorted(seen) == sorted(CATALOG)
 
 
+@pytest.mark.parametrize("limit", [-3, 0, 26, 100_000])
+def test_search_rejects_out_of_range_limits(setup, limit):
+    c, _, _ = setup
+    params = {"name": "search_catalog", "arguments": {"max_results": limit}}
+    result = c.call("tools/call", params)["result"]
+    assert result["isError"]
+    assert "max_results" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("limit", [1, 8, 25])
+def test_search_accepts_in_range_limits(setup, limit):
+    c, _, _ = setup
+    assert len(c.tool("search_catalog", max_results=limit)["results"]) == limit
+
+
 @pytest.mark.parametrize("cursor", ["not-base64!", "YWJj", "LTE="])
 def test_search_rejects_invalid_cursor(setup, cursor):
     c, _, _ = setup
@@ -425,6 +440,108 @@ def test_denied_approval_releases_its_reservation(setup):
     again = c.tool("propose_purchase", mission_id=mid, items=[{"sku": sku, "qty": k}])
     assert again["decision"] == "APPROVE", again
     assert c.tool("list_missions")["missions"][0]["pending"] == f"₹{k * c.tool('get_product', sku=sku)['price_paise'] / 100:,.2f}"
+
+
+def _edit_approval(home, approval_id, **changes):
+    f = home / "approvals.json"
+    apvs = json.loads(f.read_text(encoding="utf-8"))
+    apvs[approval_id].update(changes)
+    f.write_text(json.dumps(apvs), encoding="utf-8")
+
+
+def test_a_lost_approval_id_is_found_and_placed_once(setup):
+    c, mid, home = setup
+    sku, price, k = _fill_half_plus_one(c, mid)
+    basket = [{"sku": sku, "qty": k}]
+    lost = c.tool("propose_purchase", mission_id=mid, items=basket)["approval_id"]
+    # Without the id the agent is stuck: the same basket no longer fits, and the hint says where to look.
+    again = c.tool("propose_purchase", mission_id=mid, items=basket)
+    assert again["rule_id"] == "SPEND" and "list_approvals" in again["hint"]
+    before = {p.name: p.read_bytes() for p in home.iterdir() if p.suffix in (".json", ".jsonl")}
+    found, = c.tool("list_approvals", mission_id=f" {mid} ")["approvals"]
+    assert {p.name: p.read_bytes() for p in home.iterdir() if p.suffix in (".json", ".jsonl")} == before
+    assert 0 < found.pop("expires_in_seconds") <= 600
+    # The whole record, so a hash or signature added later fails here.
+    assert found == {"approval_id": lost, "decision": "APPROVE", "items": basket,
+                     "amount_paise": k * price, "amount": f"₹{k * price / 100:,.2f}"}
+    assert c.tool("place_order", approval_id=found["approval_id"])["status"] == "PAID"
+    assert c.tool("list_approvals", mission_id=mid) == {"approvals": []}
+    assert len(c.tool("list_orders", mission_id=mid)["orders"]) == 1
+
+
+@pytest.mark.parametrize("change", [{"used": True}, {"expires_at": 0}, {"review": "DENIED"}])
+def test_list_approvals_hides_what_cannot_be_placed(setup, change):
+    c, mid, home = setup
+    items = [{"sku": cheapest(c, "books"), "qty": 1}]
+    closed, still_open = (c.tool("propose_purchase", mission_id=mid, items=items)["approval_id"]
+                          for _ in range(2))
+    _edit_approval(home, closed, **change)
+    assert [a["approval_id"] for a in c.tool("list_approvals", mission_id=mid)["approvals"]] == [still_open]
+
+
+def test_a_mission_exhausted_by_a_lost_approval_still_lists_it(setup):
+    c, _, home = setup
+    sku = cheapest(c, "books")
+    price = c.tool("get_product", sku=sku)["price_paise"]
+    made = cli(home, "mission", "new", "--budget", str(price / 100), "--category", "books")
+    mid = json.loads(made.stdout)["mission_id"]
+    lost = c.tool("propose_purchase", mission_id=mid, items=[{"sku": sku, "qty": 1}])["approval_id"]
+    assert next(m for m in c.tool("list_missions")["missions"] if m["mission_id"] == mid)["status"] == "exhausted"
+    assert [a["approval_id"] for a in c.tool("list_approvals", mission_id=mid)["approvals"]] == [lost]
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_list_approvals_names_a_blank_mission_id(setup, blank):
+    c, mid, _ = setup
+    items = [{"sku": cheapest(c, "books"), "qty": 1}]
+    approval_id = c.tool("propose_purchase", mission_id=mid, items=items)["approval_id"]
+
+    def call(mission_id):
+        return c.call("tools/call", {"name": "list_approvals", "arguments": {"mission_id": mission_id}})["result"]
+
+    refused = call(blank)
+    assert refused["isError"] is True
+    assert refused["structuredContent"] == {"error": "mission_id must not be blank."}
+    padded = call(f"  {mid}  ")
+    assert padded["isError"] is False
+    assert [a["approval_id"] for a in padded["structuredContent"]["approvals"]] == [approval_id]
+
+
+def test_list_approvals_shows_the_mission_currency(tmp_path, monkeypatch):
+    from mcp_server import server
+
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
+    book = {"name": "Imported book", "category": "books", "price_paise": 1999, "currency": "USD",
+            "floor_paise": 1999, "ceiling_paise": 1999, "stock": 5}
+    monkeypatch.setattr(server, "CATALOG", {"USD-1": book})
+    mid = server.store.new_mission(intent="Books", budget_paise=5000, allowed=["books"], forbidden=[],
+                                   hours=1, currency="USD")["mission_id"]
+    assert server.tool_propose_purchase(mid, [{"sku": "USD-1", "qty": 1}])["decision"] == "APPROVE"
+    found, = server.tool_list_approvals(mid)["approvals"]
+    assert (found["amount"], found["currency"]) == ("$19.99", "USD")
+
+
+def test_list_approvals_stays_inside_one_mission(setup):
+    c, mid, home = setup
+    items = [{"sku": cheapest(c, "books"), "qty": 1}]
+    other = json.loads(cli(home, "mission", "new", "--budget", "2000", "--category", "books").stdout)["mission_id"]
+    c.tool("propose_purchase", mission_id=mid, items=items)
+    assert c.tool("list_approvals", mission_id=other) == {"approvals": []}
+    assert c.tool("list_approvals", mission_id="m_nope") == {"error": "unknown mission m_nope"}
+
+
+@pytest.mark.parametrize("change", [{"revoked": True}, {"expires_at": 0}])
+def test_list_approvals_is_empty_once_the_mission_ended(setup, change):
+    c, mid, home = setup
+    items = [{"sku": cheapest(c, "books"), "qty": 1}]
+    approval_id = c.tool("propose_purchase", mission_id=mid, items=items)["approval_id"]
+    assert len(c.tool("list_approvals", mission_id=mid)["approvals"]) == 1
+    f = home / "missions.json"
+    missions = json.loads(f.read_text(encoding="utf-8"))
+    missions[mid].update(change)
+    f.write_text(json.dumps(missions), encoding="utf-8")
+    assert c.tool("list_approvals", mission_id=mid) == {"approvals": []}
+    assert c.tool("place_order", approval_id=approval_id)["reason"] == "mission no longer active"
 
 
 def test_list_missions_and_inspect_agree_on_remaining(setup):
@@ -778,6 +895,87 @@ def test_shop_prompt_rejects_invalid_requests(setup):
     assert c.call("ping")["result"] == {}
 
 
+def read_resource(c: Client, uri: str) -> dict:
+    content, = c.call("resources/read", {"uri": uri})["result"]["contents"]
+    assert content["uri"] == uri
+    assert content["mimeType"] == "application/json"
+    return json.loads(content["text"])
+
+
+def test_resources_are_advertised_and_listed(setup):
+    c, mid, _ = setup
+    init = c.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                 "clientInfo": {"name": "pytest", "version": "0"}})["result"]
+    assert init["capabilities"]["resources"] == {}
+    resources = c.call("resources/list")["result"]["resources"]
+    assert [r["uri"] for r in resources] == [
+        "sellable://policy", "sellable://audit/summary", f"sellable://missions/{mid}",
+    ]
+    assert all(r["name"] and r["mimeType"] == "application/json" for r in resources)
+
+
+def test_resources_return_the_same_data_as_the_tools(setup):
+    c, mid, _ = setup
+    assert read_resource(c, "sellable://policy") == c.tool("get_policy")
+    assert read_resource(c, "sellable://audit/summary") == c.tool("verify_audit_log")
+    # The minute can tick over between the two calls, so it is compared on its own.
+    mission, (listed,) = read_resource(c, f"sellable://missions/{mid}"), c.tool("list_missions")["missions"]
+    assert abs(mission.pop("expires_in_minutes") - listed.pop("expires_in_minutes")) <= 1
+    assert mission == listed
+
+
+def test_mission_revoked_between_list_and_read_shows_its_status(setup):
+    c, mid, home = setup
+    uri = c.call("resources/list")["result"]["resources"][-1]["uri"]
+    assert read_resource(c, uri)["status"] == "active"
+    assert cli(home, "mission", "revoke", mid).returncode == 0
+    assert read_resource(c, uri)["status"] == "revoked"
+    assert uri in [r["uri"] for r in c.call("resources/list")["result"]["resources"]]
+
+
+def test_expired_mission_resource_shows_its_status(setup):
+    c, mid, home = setup
+    path = home / "missions.json"
+    missions = json.loads(path.read_text(encoding="utf-8"))
+    missions[mid]["expires_at"] = int(time.time()) - 1
+    path.write_text(json.dumps(missions), encoding="utf-8")
+    assert read_resource(c, f"sellable://missions/{mid}")["status"] == "expired"
+
+
+@pytest.mark.parametrize("uri", [
+    "sellable://nope", "sellable://missions/", "sellable://missions/m_nope", "sellable://key",
+    "sellable://missions/../key", "file:///etc/passwd", "",
+])
+def test_unknown_resource_is_an_error_and_server_keeps_serving(setup, uri):
+    c, _, _ = setup
+    assert c.call("resources/read", {"uri": uri})["error"]["code"] == -32002
+    assert c.call("ping")["result"] == {}
+
+
+@pytest.mark.parametrize("params", [{}, {"uri": None}, {"uri": 42}, {"uri": ["sellable://policy"]}])
+def test_resource_uri_must_be_a_string(setup, params):
+    c, _, _ = setup
+    assert c.call("resources/read", params)["error"]["code"] == -32602
+
+
+def test_resources_never_show_the_signing_key_or_signature(setup):
+    c, mid, home = setup
+    signature = json.loads((home / "missions.json").read_text(encoding="utf-8"))[mid]["signature"]
+    listing = c.call("resources/list")["result"]
+    shown = json.dumps([listing, *(read_resource(c, r["uri"]) for r in listing["resources"])])
+    assert (home / "key").read_bytes().hex() not in shown
+    assert signature not in shown
+
+
+def test_damaged_store_is_a_resource_error_not_a_crash(setup):
+    c, mid, home = setup
+    (home / "missions.json").write_text("{broken", encoding="utf-8")
+    for method, params in (("resources/list", {}), ("resources/read", {"uri": f"sellable://missions/{mid}"})):
+        error = c.call(method, params)["error"]
+        assert error["code"] == -32603 and "missions.json" in error["message"]
+    assert c.call("ping")["result"] == {}
+
+
 def test_audit_chain_detects_tampering(setup):
     c, mid, home = setup
     ok = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
@@ -814,7 +1012,7 @@ def test_no_tool_accepts_price_or_payee(setup):
 def test_protocol_errors(setup):
     c, _, _ = setup
     assert c.call("tools/call", {"name": "nope", "arguments": {}})["error"]["code"] == -32602
-    assert c.call("resources/list")["error"]["code"] == -32601
+    assert c.call("resources/subscribe")["error"]["code"] == -32601
     assert c.call("ping")["result"] == {}
 
 
@@ -1352,6 +1550,18 @@ def test_cli_mission_new_accepts_rupee_formatted_budget(tmp_path, budget, paise)
     r = cli(tmp_path, "mission", "new", "--budget", budget, "--category", "books")
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["budget_paise"] == paise
+
+
+@pytest.mark.parametrize(("budget", "paise", "expected_intent"), [
+    ("999.99", 99_999, "Buy books items within ₹999.99"),
+    ("1000", 100_000, "Buy books items within ₹1,000"),
+])
+def test_cli_mission_new_intent_matches_signed_budget(tmp_path, budget, paise, expected_intent):
+    r = cli(tmp_path, "mission", "new", "--budget", budget, "--category", "books")
+    assert r.returncode == 0, r.stderr
+    mission = json.loads(r.stdout)
+    assert mission["budget_paise"] == paise
+    assert mission["intent"] == expected_intent
 
 
 @pytest.mark.parametrize("budget", [
@@ -1920,6 +2130,59 @@ def test_doctor_writable_home_reports_writable(tmp_path):
     assert "[PASS] SELLABLE_HOME is writable" in r.stdout
 
 
+def test_doctor_preserves_existing_probe_sentinel_and_cleans_up(tmp_path):
+    sentinel = tmp_path / ".doctor-write-probe"
+    sentinel_bytes = b"pre-existing sentinel\n"
+    sentinel.write_bytes(sentinel_bytes)
+
+    for _ in range(2):
+        r = cli(tmp_path, "doctor")
+        assert r.returncode == 0, r.stderr
+        assert "[PASS] SELLABLE_HOME is writable" in r.stdout
+        assert sentinel.read_bytes() == sentinel_bytes
+        assert list(tmp_path.glob(".doctor-write-probe-*")) == []
+
+
+def test_doctor_cleans_up_probe_on_write_failure(tmp_path, monkeypatch, capsys):
+    import tempfile
+
+    from mcp_server import cli as cli_mod
+
+    sentinel = tmp_path / ".doctor-write-probe"
+    sentinel_bytes = b"pre-existing sentinel\n"
+    sentinel.write_bytes(sentinel_bytes)
+    real_named_temp = tempfile.NamedTemporaryFile
+    created: list[Path] = []
+
+    class _FailingTempFile:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_named_temp(*args, **kwargs)
+            self.name = self._inner.name
+            created.append(Path(self.name))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.close()
+
+        def write(self, _data):
+            raise OSError("simulated write failure")
+
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli_mod.tempfile, "NamedTemporaryFile", _FailingTempFile)
+
+    rc = cli_mod._doctor()
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "[FAIL] SELLABLE_HOME is not writable" in out
+    assert "Overall status: UNHEALTHY" in out
+    assert len(created) == 1
+    assert not created[0].exists()
+    assert sentinel.read_bytes() == sentinel_bytes
+    assert list(tmp_path.glob(".doctor-write-probe-*")) == []
+
+
 def test_doctor_unwritable_home_reports_failure(tmp_path):
     home_file = tmp_path / "notadir"
     home_file.write_text("x", encoding="utf-8")
@@ -2097,14 +2360,17 @@ def test_mcp_tools_still_refuse_blank_and_unknown_ids(setup, blank):
     sku = cheapest(c, "books")
 
     bad_prop = c.tool("propose_purchase", mission_id=blank, items=[{"sku": sku, "qty": 1}])
-    assert bad_prop["decision"] == "REJECT" and bad_prop["rule_id"] == "UNKNOWN_MISSION"
+    assert bad_prop == {
+        "decision": "REJECT", "rule_id": "INVALID_BASKET", "reason": "mission_id must not be blank.",
+    }
     assert c.tool("place_order", approval_id=blank) == {
         "status": "REFUSED", "reason": "unknown approval_id",
     }
-    assert c.tool("get_order", order_id=blank) == {"error": "unknown order "}
+    assert c.tool("get_order", order_id=blank) == {"error": "order_id must not be blank."}
 
     unknown_prop = c.tool("propose_purchase", mission_id=" m_missing ", items=[{"sku": sku, "qty": 1}])
     assert unknown_prop["decision"] == "REJECT"
+    assert unknown_prop["rule_id"] == "UNKNOWN_MISSION"
     assert unknown_prop["reason"] == "no signed mission m_missing"
     assert c.tool("place_order", approval_id=" apv_missing ") == {
         "status": "REFUSED", "reason": "unknown approval_id",
@@ -2205,6 +2471,7 @@ def _call_mcp(name, arguments=None, req_id=1) -> dict:
     ("get_product", {"sku": "BOOK-001", "extra": None}),
     ("list_categories", {"unexpected": None}),
     ("list_missions", {"extra": 1}),
+    ("list_approvals", {"mission_id": "m_1", "extra": 1}),
     ("place_order", {"approval_id": "apv_1", "extra": 1}),
     ("get_order", {"order_id": "ord_1", "extra": 1}),
     ("list_orders", {"extra": None}),
@@ -2227,6 +2494,8 @@ def test_schema_rejects_unknown_fields_including_null(tmp_path, monkeypatch, nam
     ("get_order", {}, "missing required field: order_id"),
     ("get_order", None, "missing required field: order_id"),
     ("get_product", {"sku": None}, "sku must be string"),
+    ("list_approvals", {}, "missing required field: mission_id"),
+    ("list_approvals", {"mission_id": None}, "mission_id must be string"),
     ("place_order", {"approval_id": None}, "approval_id must be string"),
     ("get_order", {"order_id": None}, "order_id must be string"),
 ])
@@ -2268,7 +2537,7 @@ def test_schema_rejects_non_dict_arguments(tmp_path, monkeypatch, bad_args):
     assert result["content"][0]["text"] == "arguments must be an object"
 
 
-def test_schema_normalizes_integer_floats_and_preserves_clamping(tmp_path, monkeypatch):
+def test_schema_normalizes_integer_floats(tmp_path, monkeypatch):
     import mcp_server.server as srv
 
     monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
@@ -2292,13 +2561,6 @@ def test_schema_normalizes_integer_floats_and_preserves_clamping(tmp_path, monke
     assert len(res_float["structuredContent"]["results"]) == 5
     assert captured[-1] == {"max_results": 5}
     assert type(captured[-1]["max_results"]) is int
-
-    low = _call_mcp("search_catalog", {"max_results": 0})["result"]
-    assert low["isError"] is False and len(low["structuredContent"]["results"]) == 1
-
-    high = _call_mcp("search_catalog", {"max_results": 100})["result"]
-    assert high["isError"] is False and len(high["structuredContent"]["results"]) == 25
-
 
 @pytest.mark.parametrize(("name", "arguments", "fragment"), [
     ("search_catalog", {"max_results": True}, "integer"),
@@ -2328,12 +2590,16 @@ def test_schema_rejects_invalid_types_and_non_finite_numbers(tmp_path, monkeypat
     assert fragment in result["content"][0]["text"]
 
 
-def test_schema_accepts_huge_integers_without_overflow(tmp_path, monkeypatch):
+def test_schema_handles_huge_integers_without_overflow(tmp_path, monkeypatch):
     monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
-    resp = _call_mcp("search_catalog", {"max_price_inr": 10**400, "max_results": 10**400})
+    resp = _call_mcp("search_catalog", {"max_price_inr": 10**400, "max_results": 25})
     result = resp["result"]
     assert result["isError"] is False
     assert len(result["structuredContent"]["results"]) == 25
+
+    result = _call_mcp("search_catalog", {"max_results": 10**400})["result"]
+    assert result["isError"]
+    assert "max_results" in result["content"][0]["text"]
 
 
 @pytest.mark.parametrize("bad_name", ["no_such_tool", 123, ["bad"], None])
@@ -2502,3 +2768,80 @@ def test_confirmation_flow_passes_cleaned_arguments_to_both_invocations(tmp_path
         {"limit": 4, "limit_type": int},
         {"limit": 4, "limit_type": int},
     ]
+
+
+def test_invalid_ids_through_tools_call(tmp_path):
+    from mcp_server import store
+
+    with store.use_home(tmp_path):
+        before = store.approvals()
+        for value in ("", "   ", "\t\n", 42):
+            for tool, field in (("get_order", "order_id"), ("list_orders", "mission_id")):
+                result = _call_mcp(tool, {field: value})["result"]
+                assert result["isError"] is True
+                assert field in result["content"][0]["text"]
+
+            proposal = _call_mcp("propose_purchase", {
+                "mission_id": value, "items": [{"sku": "BOOK-001", "qty": 1}],
+            })["result"]["structuredContent"]
+            assert proposal["decision"] == "REJECT"
+            assert "mission_id" in proposal["reason"]
+            assert store.approvals() == before
+
+        unknown = _call_mcp("get_order", {"order_id": "ord_missing"})["result"]
+        assert unknown["structuredContent"] == {"error": "unknown order ord_missing"}
+        assert _call_mcp("list_orders", {})["result"]["structuredContent"] == {"orders": []}
+
+
+@pytest.mark.parametrize("raw_id", ["m_nope", " m_nope ", "\tm_nope\n"])
+def test_list_orders_rejects_unknown_mission_id(setup, raw_id):
+    c, _, _ = setup
+    resp = c.call("tools/call", {"name": "list_orders", "arguments": {"mission_id": raw_id}})
+    result = resp["result"]
+    assert result["isError"] is True
+    assert result["structuredContent"] == {"error": "unknown mission m_nope"}
+
+
+@pytest.mark.parametrize("pad", [" {} ", "\t{}\t", "\n{}\n", *[f"{s}{{}}{s}" for s in INVISIBLE_SPACES]])
+def test_list_orders_ignores_spaces_around_valid_mission_id(setup, pad):
+    c, mid, _ = setup
+    proposal = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
+    order = c.tool("place_order", approval_id=proposal["approval_id"])
+
+    exact = c.call("tools/call", {"name": "list_orders", "arguments": {"mission_id": mid}})["result"]
+    assert exact["isError"] is False
+    assert [o["order_id"] for o in exact["structuredContent"]["orders"]] == [order["order_id"]]
+
+    padded = c.call("tools/call", {"name": "list_orders", "arguments": {"mission_id": pad.format(mid)}})["result"]
+    assert padded["isError"] is False
+    assert padded["structuredContent"] == exact["structuredContent"]
+
+
+def test_list_orders_does_not_trim_zero_width_space(setup):
+    c, mid, _ = setup
+    zw = f"\u200b{mid}\u200b"
+    result = c.call("tools/call", {"name": "list_orders", "arguments": {"mission_id": zw}})["result"]
+    assert result["isError"] is True
+    assert result["structuredContent"] == {"error": f"unknown mission {zw}"}
+
+
+def test_list_orders_known_empty_mission_and_omitted_mission(setup):
+    c, mid, home = setup
+    empty_res = c.call("tools/call", {"name": "list_orders", "arguments": {"mission_id": mid}})["result"]
+    assert empty_res["isError"] is False
+    assert empty_res["structuredContent"] == {"orders": []}
+
+    proposal = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
+    order = c.tool("place_order", approval_id=proposal["approval_id"])
+
+    r2 = cli(home, "mission", "new", "--budget", "500", "--category", "books")
+    assert r2.returncode == 0, r2.stderr
+    mid2 = json.loads(r2.stdout)["mission_id"]
+
+    still_empty = c.call("tools/call", {"name": "list_orders", "arguments": {"mission_id": mid2}})["result"]
+    assert still_empty["isError"] is False
+    assert still_empty["structuredContent"] == {"orders": []}
+
+    all_orders = c.call("tools/call", {"name": "list_orders", "arguments": {}})["result"]
+    assert all_orders["isError"] is False
+    assert [o["order_id"] for o in all_orders["structuredContent"]["orders"]] == [order["order_id"]]
