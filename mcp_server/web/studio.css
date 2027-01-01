@@ -188,6 +188,10 @@ nav{height:auto;padding:14px 0;gap:10px}
 #updateOrder{background:#f9f6ed;color:var(--ink);margin-top:18px;display:block;width:100%;padding:14px;border-radius:10px}
 #draftInfo{font-size:14px;margin:10px 0;color:var(--muted)}
 #stockWarning{background:#fff0d7;padding:12px 16px;border-radius:8px;margin:12px 0}
+#shortages{font-size:15px;margin:0 0 12px;border:0}
+#shortages table{width:100%;border-collapse:collapse;margin-bottom:12px}
+#shortages :is(th,td){padding:8px 6px;text-align:right;border-top:1px solid var(--line)}
+#shortages :is(th,td):first-child{width:40%;text-align:left;overflow-wrap:anywhere}
 #batchResults .bar{flex-wrap:wrap}
 #undoEdit{text-decoration:underline}
 #batchCount{font-size:clamp(16px,1.5vw,20px)}

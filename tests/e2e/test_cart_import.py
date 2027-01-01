@@ -316,6 +316,56 @@ def test_order_review_private_edits_stock_and_exports(tmp_path):
         browser.close()
 
 
+def test_order_review_lists_every_shared_stock_shortage():
+    with pw.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.getenv("PLAYWRIGHT_CHANNEL"))
+        page = browser.new_page()
+        page.set_default_timeout(4500)
+        page.route("**/*", lambda route: route.abort())
+        page.set_content(landing("localhost:8765", True))
+        page.locator('nav a[href="#studio"]').click()
+        page.locator(".actions .primary").click()
+
+        def put(selector, lines):
+            page.locator(selector).set_input_files({
+                "name": "data.csv", "mimeType": "text/csv", "buffer": "\n".join(lines).encode()
+            })
+
+        def shortages():
+            pw.expect(page.locator("#shortages table")).to_be_visible()
+            return [row.split("\t") for row in page.locator("#shortages tbody tr").all_inner_texts()]
+
+        skus = [f"S{n}" for n in range(1, 7)]
+        put("#file", ["sku,name,category,price_inr,stock", *(f"{sku},Item,office,1,3" for sku in skus),
+                      "PEN,Pen,office,1,9", "GOLD,Gold pen,office,5000,1"])
+        # Each order fits the stock on its own. Together they need more of every S item than there is.
+        put("#ordersFile", ["order_id,sku,qty", *(f"A,{sku},2" for sku in skus), *(f"B,{sku},2" for sku in skus),
+                            "C,S1,3", "C,PEN,1", "BLOCKED,S2,3", "BLOCKED,GOLD,1"])
+        pw.expect(page.locator("#batchCount")).to_contain_text("1 blocked")
+        pw.expect(page.locator("#stockWarning")).to_contain_text("and 2 more")
+        details = page.locator("#shortages")
+        pw.expect(details.locator("table")).to_be_hidden()
+        pw.expect(details.locator("summary")).to_have_text("Show all 6 shortages")
+        details.locator("summary").click()
+        # the blocked order does not count, and there is enough of PEN
+        before = [["S1", "7", "3", "4"], *([sku, "4", "3", "1"] for sku in skus[1:])]
+        assert shortages() == before
+
+        page.get_by_role("button", name="Inspect B", exact=True).click()
+        page.get_by_role("button", name="Decrease S6").click()
+        page.locator("#updateOrder").click()
+        pw.expect(details.locator("tbody tr")).to_have_count(5)
+        assert shortages() == before[:-1]
+        page.locator("#undoEdit").click()
+        pw.expect(details.locator("tbody tr")).to_have_count(6)
+        assert shortages() == before
+
+        put("#ordersFile", ["order_id,sku,qty", "A,S1,2"])
+        pw.expect(page.locator("#batchCount")).to_contain_text("1 ready for review")
+        pw.expect(details).to_be_hidden()
+        browser.close()
+
+
 def test_csv_errors_name_the_row_of_the_file():
     with pw.sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=os.getenv("PLAYWRIGHT_CHANNEL"))

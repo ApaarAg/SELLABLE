@@ -245,6 +245,15 @@
     $('#stockWarning').textContent='Combined stock warning · '+shortages.slice(0,4)
       .map(([sku,qty])=>sku+' needs '+qty+', only '+catalog.get(sku).stock+' available').join(' / ')+
       (shortages.length>4?' and '+(shortages.length-4)+' more':'')+'. Individual reviews share this stock.';
+    const shortageList=$('#shortages');
+    shortageList.hidden=!shortages.length;
+    if(!shortages.length)shortageList.open=false;
+    shortageList.querySelector('summary').textContent='Show '+(shortages.length===1?'the shortage':'all '+shortages.length+' shortages');
+    shortageList.querySelector('tbody').replaceChildren(...shortages.map(([sku,qty])=>{
+      const {stock}=catalog.get(sku),row=el('tr','');
+      row.append(el('td',sku),el('td',qty),el('td',stock),el('td',qty-stock));
+      return row;
+    }));
     $('#batchCount').textContent=valid?
       results.length+' orders  /  '+(results.length-invalid-ready)+' blocked  /  '+ready+' ready for review  /  '+invalid+' invalid':
       'Enter a valid whole rupee limit to review orders.';

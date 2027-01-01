@@ -22,6 +22,8 @@
 <button id="saveReport">Report CSV ↓</button><button id="saveDraft" class="secondary">Draft orders ↓</button></div></div>
 <div id="breakdown" role="group" aria-label="Filter by reason"></div>
 <p id="stockWarning" hidden role="status"></p>
+<details id="shortages" hidden><summary></summary>
+<table><thead><tr><th>SKU</th><th>Requested</th><th>Available</th><th>Short by</th></tr></thead><tbody></tbody></table></details>
 <p id="draftInfo"></p>
 <div class="filters"><label>Show <select id="filter"><option value="">All orders</option><option value="blocked">Blocked only</option><option value="PENDING">Ready for review</option><option value="INVALID">Invalid only</option><option value="R1_BUDGET">Budget</option><option value="STOCK">Stock</option><option value="R2_FORBIDDEN">Category</option></select></label>
 <label>Find order <input type="search" placeholder="Order ID or SKU" id="findOrder"></label></div>
