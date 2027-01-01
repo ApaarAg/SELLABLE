@@ -1,6 +1,23 @@
 /** Sessionless merchant client for Node.js 22+. Keep tokens on the server. */
-export type Mission = {mission_id: string; remaining_paise: number; status: string};
-export type Product = {sku: string; name: string; category: string; price_paise: number; stock_left: number};
+/** Older catalogs and missions have no `currency`. Their amounts are in rupees. */
+type Money = {currency?: string};
+/** `budget`, `spent`, `pending`, `remaining` and the limits are formatted for display, such as "₹2,000.00". */
+export type Mission = Money & {
+  mission_id: string; intent: string; status: string;
+  budget: string; spent: string; pending: string; remaining: string; remaining_paise: number;
+  allowed_categories: string[]; forbidden_categories: string[];
+  max_item_price?: string; confirm_over?: string; expires_in_minutes: number;
+};
+/** A search result. `price` is `price_paise` formatted for display. */
+export type Product = Money & {
+  sku: string; name: string; category: string;
+  price_paise: number; price: string; rating: number | null; stock_left: number;
+};
+type Facts = Record<string, string | number | boolean>;
+/** What `getProduct` adds. A catalog may leave out any of these. */
+export type ProductDetails = Product & {
+  description?: string; attributes?: Facts; compatible_with?: string[]; policies?: Facts;
+};
 export type BasketItem = {sku: string; qty: number};
 export type ProposalLine = BasketItem & {unit: string; line: string};
 export type Proposal =
@@ -92,7 +109,7 @@ export class Sellable {
   async search(query = "", cursor?: string, options: SearchOptions = {}) {
     return (await this.searchPage(query, cursor, options)).results;
   }
-  getProduct(sku: string) { return this.call<Product>("get_product", {sku}); }
+  getProduct(sku: string) { return this.call<ProductDetails>("get_product", {sku}); }
   getOrder(order_id: string) { return this.call<Order>("get_order", {order_id}); }
   async listCategories() {
     return (await this.call<{categories: Record<string, number>}>("list_categories")).categories;
