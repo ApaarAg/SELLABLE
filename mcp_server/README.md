@@ -389,10 +389,22 @@ Other commands: `mission list`, `mission revoke <id>`, `orders`, `audit verify`,
 | `list_categories` | categories with counts |
 | `list_missions` | your signed missions with budget, spent, pending (held by unused approvals), remaining, scope, expiry |
 | `propose_purchase` | `{mission_id, items:[{sku, qty}]}` → APPROVE with `approval_id`, or REJECT with rule and hint |
+| `list_approvals` | `{mission_id}` → approvals not used or expired yet, with basket, amount and time left; use it when a `propose_purchase` reply was lost |
 | `place_order` | `{approval_id}` → executes that basket once, at catalog prices |
 | `get_order`, `list_orders` | order lookup |
 | `get_policy` | the rules, in plain words |
 | `verify_audit_log` | recompute the hash chain |
+
+### Resources
+
+Clients that support MCP resources can show this read-only context without a model turn. Each one
+returns the same JSON as the matching tool.
+
+| Resource | Same data as |
+|---|---|
+| `sellable://policy` | `get_policy` |
+| `sellable://audit/summary` | `verify_audit_log` |
+| `sellable://missions/{mission_id}` | that mission's entry in `list_missions`, including its status |
 
 ## What is tested
 

@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from examples.shop_mcp import read_catalog
-from mcp_server import sources
+from mcp_server import server, sources
+from mcp_server.server import read_catalog
 from mcp_server.sources import local
 
 
@@ -93,39 +93,125 @@ def test_local_import_empty_csv(tmp_path: Path):
         local(csv_file)
 
 
-def test_read_catalog_import_csv_with_reordered_columns():
-    products = read_catalog(
-        b"sku,name,category,stock,price_paise\nA1,Book,books,3,1500\n"
+def test_read_catalog_import_csv_with_reordered_columns(tmp_path: Path):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text(
+        "sku,name,category,stock,price_paise\nA1,Book,books,3,1500\n",
+        encoding="utf-8",
     )
-
+    products = read_catalog(csv_file)
     assert products["A1"]["price_paise"] == 1500
     assert products["A1"]["stock"] == 3
 
 
 @pytest.mark.parametrize("extra_value", ["somevalue", ""])
-def test_read_catalog_import_csv_with_extra_columns(extra_value: str):
-    data = (
+def test_read_catalog_import_csv_with_extra_columns(tmp_path: Path, extra_value: str):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text(
         "sku,name,category,price_paise,stock,somekey\n"
-        f"A1,Book,books,1500,3,{extra_value}\n"
-    ).encode()
-
-    products = read_catalog(data)
-
+        f"A1,Book,books,1500,3,{extra_value}\n",
+        encoding="utf-8",
+    )
+    products = read_catalog(csv_file)
     assert products["A1"]["price_paise"] == 1500
     assert products["A1"]["stock"] == 3
     assert "somekey" not in products["A1"]
 
 
-def test_read_catalog_import_csv_with_missing_required_column():
-    data = b"sku,name,category,stock\nA1,Book,books,3\n"
-
+def test_read_catalog_import_csv_with_missing_required_column(tmp_path: Path):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text("sku,name,category,stock\nA1,Book,books,3\n", encoding="utf-8")
     with pytest.raises(ValueError, match="CSV is missing column: price_paise"):
-        read_catalog(data)
+        read_catalog(csv_file)
 
 
-def test_read_catalog_import_empty_csv():
-    with pytest.raises(ValueError, match="CSV is missing column:"):
-        read_catalog(b"")
+def test_extract_catalog_scopes_state_and_catalog(tmp_path: Path, monkeypatch):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text(
+        "sku,name,category,price_paise,stock\nA1,Book,books,1500,3\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path / "state"))
+    original = dict(server.CATALOG)
+    try:
+        argv = ["--catalog", str(csv_file), "mission", "new"]
+        assert server._extract_catalog(argv) == ["mission", "new"]
+        assert list(server.CATALOG) == ["A1"]
+        assert server.store.home().parent.name == "snapshots"
+        assert server.os.environ["SELLABLE_HOME"] == str(tmp_path / "state")
+    finally:
+        server._catalog_home.close()
+        server.CATALOG.clear()
+        server.CATALOG.update(original)
+
+
+def test_catalog_snapshot_uses_the_bytes_that_were_hashed(tmp_path: Path, monkeypatch):
+    csv_file = tmp_path / "products.csv"
+    original = "sku,name,category,price_paise,stock\nA1,Book,books,1500,3\n"
+    csv_file.write_bytes(original.encode())
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path / "state"))
+    original_catalog = dict(server.CATALOG)
+    real_read_bytes = Path.read_bytes
+
+    def read_then_replace(self):
+        data = real_read_bytes(self)
+        if self == csv_file.resolve():
+            csv_file.write_text(
+                "sku,name,category,price_paise,stock\nB2,Pen,stationery,200,5\n",
+                encoding="utf-8",
+            )
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_replace)
+    try:
+        server._extract_catalog(["--catalog", str(csv_file), "mission", "new"])
+        assert list(server.CATALOG) == ["A1"]
+        digest = server.hashlib.sha256(
+            server.os.fsencode(csv_file.resolve()) + bytes([0]) + original.encode()
+        ).hexdigest()
+        assert server.store.home().name == digest
+    finally:
+        server._catalog_home.close()
+        server.CATALOG.clear()
+        server.CATALOG.update(original_catalog)
+
+
+def test_extract_catalog_requires_a_path():
+    with pytest.raises(SystemExit, match="--catalog requires a CSV path"):
+        server._extract_catalog(["--catalog"])
+
+
+def test_extract_catalog_rejects_invalid_csv(tmp_path: Path):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text("sku,name\nA1,Book\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="--catalog: CSV is missing column"):
+        server._extract_catalog(["serve", "--catalog", str(csv_file)])
+
+
+def test_read_catalog_import_empty_csv(tmp_path: Path):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="CSV is empty"):
+        read_catalog(csv_file)
+
+
+def test_read_catalog_rejects_header_only_csv(tmp_path: Path):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text("sku,name,category,price_paise,stock\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="catalog is empty"):
+        read_catalog(csv_file)
+
+
+def test_read_catalog_uses_shared_local_reader(tmp_path: Path, monkeypatch):
+    csv_file = tmp_path / "products.csv"
+    seen = []
+
+    def fake_local(path, data=None):
+        seen.append((path, data))
+        return {"A1": {"name": "Book"}}
+
+    monkeypatch.setattr("mcp_server.sources.local", fake_local)
+    assert read_catalog(csv_file) == {"A1": {"name": "Book"}}
+    assert seen == [(csv_file, None)]
 
 
 def test_local_import_csv_with_empty_extra_column(tmp_path: Path):
@@ -387,3 +473,21 @@ def test_local_csv_utf8_with_bom_and_rupee_symbol_imports_products(tmp_path: Pat
     assert products["SKU-20"]["name"] == "Handloom Shawl"
     assert products["SKU-20"]["stock"] == 3
     assert products["SKU-20"]["price_paise"] == 129950
+
+
+def test_extract_catalog_after_mission_new(monkeypatch):
+    applied = []
+    monkeypatch.setattr(server, '_apply_catalog', applied.append)
+    argv = ['mission', 'new', '--budget', '2000', '--catalog', 'shop.csv']
+    assert server._extract_catalog(argv) == ['mission', 'new', '--budget', '2000']
+    assert applied == ['shop.csv']
+    assert server._extract_catalog(['serve', '--http', '--catalog', 'shop.csv']) == [
+        'serve',
+        '--http',
+    ]
+    assert server._extract_catalog(['demo', '--catalog', 'shop.csv']) == [
+        'demo',
+        '--catalog',
+        'shop.csv',
+    ]
+    assert applied == ['shop.csv', 'shop.csv']
